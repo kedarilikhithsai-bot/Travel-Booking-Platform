@@ -1,0 +1,361 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudVoyage Unified Travel Booking Platform on AWS:
+  DynamoDB (Users, Listings, Bookings), SNS Email Alerts, Least-Privilege IAM Role,
+  Application Load Balancer, and Auto Scaling Group of EC2 Instances (IMDSv2 enforced).
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC ID where the ALB and EC2 Auto Scaling Group will run.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two subnets in different Availability Zones.
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium, t3.large]
+    Description: EC2 instance type for the application tier.
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI ID from SSM Parameter Store.
+  MinSize:
+    Type: Number
+    Default: 1
+    MinValue: 1
+  MaxSize:
+    Type: Number
+    Default: 4
+    MinValue: 1
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  JwtSecretKey:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Strong random secret (at least 32 chars) used to sign JWT session tokens.
+  AppRepoUrl:
+    Type: String
+    Default: ""
+    Description: Optional Git repository URL to clone onto EC2 instances during bootstrap.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Amazon DynamoDB Tables (On-Demand Scaling + Encryption + Point-in-Time Recovery)
+  # ---------------------------------------------------------------------------
+  TravelUsersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: TravelUsers
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: email
+          AttributeType: S
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: EmailIndex
+          KeySchema:
+            - AttributeName: email
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+
+  TravelListingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: TravelListings
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: listing_id
+          AttributeType: S
+        - AttributeName: travel_type
+          AttributeType: S
+        - AttributeName: departure_date
+          AttributeType: S
+      KeySchema:
+        - AttributeName: listing_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: TypeDateIndex
+          KeySchema:
+            - AttributeName: travel_type
+              KeyType: HASH
+            - AttributeName: departure_date
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  TravelBookingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: TravelBookings
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: booking_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: booking_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserBookingsIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ---------------------------------------------------------------------------
+  # Amazon SNS Topic for Real-Time Confirmation & Cancellation Email Alerts
+  # ---------------------------------------------------------------------------
+  TravelBookingAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: TravelBookingAlerts
+      DisplayName: CloudVoyage Travel Alerts
+
+  # ---------------------------------------------------------------------------
+  # Least-Privilege IAM Role & Instance Profile for EC2 Instances
+  # ---------------------------------------------------------------------------
+  TravelAppEC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-EC2Role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Enables secure shell access via AWS Systems Manager without opening SSH port 22
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: TravelBookingLeastPrivilegePolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DynamoDBTableAndIndexAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:BatchWriteItem
+                  - dynamodb:ConditionCheckItem
+                Resource:
+                  - !GetAtt TravelUsersTable.Arn
+                  - !Sub "${TravelUsersTable.Arn}/index/*"
+                  - !GetAtt TravelListingsTable.Arn
+                  - !Sub "${TravelListingsTable.Arn}/index/*"
+                  - !GetAtt TravelBookingsTable.Arn
+                  - !Sub "${TravelBookingsTable.Arn}/index/*"
+              - Sid: SNSTopicPublishAndSubscribe
+                Effect: Allow
+                Action:
+                  - sns:Publish
+                  - sns:Subscribe
+                  - sns:ListSubscriptionsByTopic
+                  - sns:GetSubscriptionAttributes
+                  - sns:SetSubscriptionAttributes
+                Resource: !Ref TravelBookingAlertsTopic
+
+  TravelAppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref TravelAppEC2Role
+
+  # ---------------------------------------------------------------------------
+  # Security Groups (ALB -> EC2 Port 80 Only)
+  # ---------------------------------------------------------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP traffic to Application Load Balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP only from the Application Load Balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  # ---------------------------------------------------------------------------
+  # EC2 Launch Template, Application Load Balancer & Auto Scaling Group
+  # ---------------------------------------------------------------------------
+  TravelLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-LaunchTemplate"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt TravelAppInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref EC2SecurityGroup
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              Encrypted: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            dnf update -y
+            dnf install -y python3 python3-pip nginx git
+
+            cat <<'EOF' > /etc/travel-booking.env
+            STORAGE_BACKEND=aws
+            APP_ENV=production
+            HOST=127.0.0.1
+            PORT=8000
+            AWS_REGION=${AWS::Region}
+            DYNAMODB_USERS_TABLE=${TravelUsersTable}
+            DYNAMODB_LISTINGS_TABLE=${TravelListingsTable}
+            DYNAMODB_BOOKINGS_TABLE=${TravelBookingsTable}
+            SNS_TOPIC_ARN=${TravelBookingAlertsTopic}
+            JWT_SECRET_KEY=${JwtSecretKey}
+            JWT_EXPIRY_HOURS=24
+            EOF
+            chmod 600 /etc/travel-booking.env
+
+            mkdir -p /opt/travel-booking
+            if [ -n "${AppRepoUrl}" ]; then
+              git clone "${AppRepoUrl}" /opt/travel-booking
+              cd /opt/travel-booking
+              python3 -m venv .venv
+              .venv/bin/pip install --upgrade pip
+              .venv/bin/pip install -r requirements.txt
+              cp infra/nginx-travel.conf /etc/nginx/conf.d/travel-booking.conf
+              cp infra/travel-booking.service /etc/systemd/system/travel-booking.service
+              systemctl daemon-reload
+              systemctl enable --now travel-booking
+              systemctl enable --now nginx
+            fi
+
+  TravelLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub "${AWS::StackName}-ALB"
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref ALBSecurityGroup
+      Subnets: !Ref SubnetIds
+
+  TravelTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-TG"
+      Port: 80
+      Protocol: HTTP
+      VpcId: !Ref VpcId
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+
+  TravelALBListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref TravelLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TravelTargetGroup
+
+  TravelAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "${AWS::StackName}-ASG"
+      VPCZoneIdentifier: !Ref SubnetIds
+      LaunchTemplate:
+        LaunchTemplateId: !Ref TravelLaunchTemplate
+        Version: !GetAtt TravelLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 180
+      TargetGroupARNs:
+        - !Ref TravelTargetGroup
+
+  CPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref TravelAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 60.0
+
+Outputs:
+  ApplicationURL:
+    Description: Public HTTP URL for the Application Load Balancer
+    Value: !Sub "http://${TravelLoadBalancer.DNSName}"
+  SNSTopicArn:
+    Description: Amazon SNS Topic ARN for real-time email alerts
+    Value: !Ref TravelBookingAlertsTopic
+  UsersTableName:
+    Value: !Ref TravelUsersTable
+  ListingsTableName:
+    Value: !Ref TravelListingsTable
+  BookingsTableName:
+    Value: !Ref TravelBookingsTable
+  EC2RoleArn:
+    Value: !GetAtt TravelAppEC2Role.Arn

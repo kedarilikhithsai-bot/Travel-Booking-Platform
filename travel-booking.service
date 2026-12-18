@@ -1,0 +1,16 @@
+[Unit]
+Description=CloudVoyage Unified Travel Booking Platform (Gunicorn)
+After=network.target
+
+[Service]
+Type=simple
+User=ec2-user
+Group=ec2-user
+WorkingDirectory=/opt/travel-booking
+EnvironmentFile=/etc/travel-booking.env
+ExecStart=/opt/travel-booking/.venv/bin/gunicorn --workers 3 --bind 127.0.0.1:8000 --access-logfile - --error-logfile - run:app
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

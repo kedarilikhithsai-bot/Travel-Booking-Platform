@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CloudVoyage — Unified AWS Travel Booking Platform</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/styles.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <div class="brand-logo">CV</div>
+        <div>
+          <h1>CloudVoyage</h1>
+          <p class="subtitle">Flights · Trains · Buses · Hotels — Powered by AWS</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="backendBadge" class="badge badge-neutral">Checking status...</span>
+        <div id="authGuestActions" class="btn-group">
+          <button id="openLoginBtn" class="btn btn-ghost">Sign In</button>
+          <button id="openRegisterBtn" class="btn btn-primary">Register</button>
+        </div>
+        <div id="authUserActions" class="user-pill hidden">
+          <span id="userGreeting" class="user-name"></span>
+          <span id="snsStatusBadge" class="badge badge-info" title="Amazon SNS Email Alert Status">SNS: Checking</span>
+          <button id="refreshSnsBtn" class="btn btn-xs btn-ghost" title="Subscribe / Refresh SNS Email Status">Alerts</button>
+          <button id="logoutBtn" class="btn btn-xs btn-outline">Sign Out</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-layout">
+    <section class="hero-card">
+      <div class="hero-copy">
+        <h2>One Place for Every Journey</h2>
+        <p>
+          Search and book buses, trains, flights, and hotels together with atomic inventory tracking
+          in <strong>Amazon DynamoDB</strong>, instant email notifications via <strong>Amazon SNS</strong>,
+          and secure <strong>IAM</strong>-backed hosting on <strong>Amazon EC2</strong>.
+        </p>
+      </div>
+
+      <div class="mode-tabs" role="tablist" aria-label="Travel Modes">
+        <button class="mode-tab active" data-type="all">All Modes</button>
+        <button class="mode-tab" data-type="flight">Flights</button>
+        <button class="mode-tab" data-type="train">Trains</button>
+        <button class="mode-tab" data-type="bus">Buses</button>
+        <button class="mode-tab" data-type="hotel">Hotels</button>
+      </div>
+
+      <form id="searchForm" class="search-grid">
+        <div class="field">
+          <label for="originInput">Origin / City</label>
+          <input id="originInput" type="text" placeholder="e.g. New York, London, Bengaluru" />
+        </div>
+        <div class="field">
+          <label for="destinationInput">Destination / City</label>
+          <input id="destinationInput" type="text" placeholder="e.g. Boston, Paris, Mumbai" />
+        </div>
+        <div class="field">
+          <label for="dateInput">Travel Date</label>
+          <input id="dateInput" type="date" />
+        </div>
+        <div class="field">
+          <label for="unitsInput">Travellers / Rooms</label>
+          <input id="unitsInput" type="number" min="1" max="20" value="1" />
+        </div>
+        <div class="field">
+          <label for="maxPriceInput">Max Price (INR)</label>
+          <input id="maxPriceInput" type="number" min="0" step="100" placeholder="Any" />
+        </div>
+        <div class="field search-submit">
+          <button type="submit" class="btn btn-primary btn-block">Search Travel</button>
+          <button type="button" id="resetSearchBtn" class="btn btn-ghost btn-block">Clear</button>
+        </div>
+      </form>
+    </section>
+
+    <div id="toastBanner" class="toast hidden" role="status"></div>
+
+    <div class="view-nav">
+      <button id="tabListingsBtn" class="view-tab active">Available Travel (<span id="listingsCount">0</span>)</button>
+      <button id="tabBookingsBtn" class="view-tab">My Bookings (<span id="bookingsCount">0</span>)</button>
+      <button id="tabAlertsBtn" class="view-tab hidden">SNS Alert Log (<span id="alertsCount">0</span>)</button>
+    </div>
+
+    <section id="listingsSection" class="panel">
+      <div id="listingsGrid" class="cards-grid"></div>
+      <div id="listingsEmpty" class="empty-state hidden">
+        No travel options match your current search filters. Try clearing filters to view all routes and stays.
+      </div>
+    </section>
+
+    <section id="bookingsSection" class="panel hidden">
+      <div id="bookingsGuestPrompt" class="empty-state">
+        Please <button id="promptLoginBtn" class="link-btn">sign in</button> or
+        <button id="promptRegisterBtn" class="link-btn">register</button> to view and manage your bookings.
+      </div>
+      <div id="bookingsList" class="bookings-list"></div>
+      <div id="bookingsEmpty" class="empty-state hidden">
+        You have no bookings yet. Search flights, trains, buses, or hotels above to book your next trip!
+      </div>
+    </section>
+
+    <section id="alertsSection" class="panel hidden">
+      <p class="section-note">
+        Showing simulated Amazon SNS email dispatches recorded in <strong>local mode</strong>.
+        In AWS mode, Amazon SNS delivers these alerts directly to your verified email inbox.
+      </p>
+      <div id="alertsList" class="alerts-list"></div>
+      <div id="alertsEmpty" class="empty-state hidden">
+        No booking confirmation or cancellation alerts dispatched yet.
+      </div>
+    </section>
+  </main>
+
+  <!-- Auth Modal -->
+  <div id="authModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="authModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="authModalTitle">Sign In</h3>
+        <button class="icon-close" data-close="authModal" aria-label="Close">&times;</button>
+      </div>
+      <form id="authForm" class="stack-form">
+        <div id="registerFields" class="stack-form hidden">
+          <div class="field">
+            <label for="authFullName">Full Name</label>
+            <input id="authFullName" type="text" placeholder="Alex Morgan" />
+          </div>
+          <div class="field">
+            <label for="authPhone">Phone (Optional)</label>
+            <input id="authPhone" type="tel" placeholder="+1 555 014 8899" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="authEmail">Email Address (receives SNS alerts)</label>
+          <input id="authEmail" type="email" required placeholder="alex@example.com" />
+        </div>
+        <div class="field">
+          <label for="authPassword">Password (min 8 characters)</label>
+          <input id="authPassword" type="password" required minlength="8" placeholder="••••••••" />
+        </div>
+        <p id="authError" class="form-error hidden"></p>
+        <button type="submit" id="authSubmitBtn" class="btn btn-primary btn-block">Sign In</button>
+        <p class="modal-switch">
+          <span id="authSwitchText">New to CloudVoyage?</span>
+          <button type="button" id="authSwitchBtn" class="link-btn">Create an account</button>
+        </p>
+      </form>
+    </div>
+  </div>
+
+  <!-- Booking Modal -->
+  <div id="bookingModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="bookingModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Confirm Your Booking</h3>
+        <button class="icon-close" data-close="bookingModal" aria-label="Close">&times;</button>
+      </div>
+      <div id="bookingSummaryBox" class="summary-box"></div>
+      <form id="bookingForm" class="stack-form">
+        <input type="hidden" id="bookingListingId" />
+        <div class="field">
+          <label for="bookingUnits">Seats / Rooms</label>
+          <input id="bookingUnits" type="number" min="1" max="20" value="1" required />
+        </div>
+        <div class="field">
+          <label for="bookingTravellerName">Primary Traveller Name</label>
+          <input id="bookingTravellerName" type="text" required />
+        </div>
+        <div class="field">
+          <label for="bookingNotes">Special Requests (Optional)</label>
+          <input id="bookingNotes" type="text" placeholder="Window seat, late check-in, vegetarian meal..." />
+        </div>
+        <div class="price-summary">
+          <span>Total Amount</span>
+          <strong id="bookingTotalPrice">₹0.00</strong>
+        </div>
+        <p id="bookingError" class="form-error hidden"></p>
+        <button type="submit" id="confirmBookingBtn" class="btn btn-primary btn-block">
+          Confirm &amp; Send SNS Alert
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
